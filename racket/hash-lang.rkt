@@ -455,7 +455,7 @@
       (let loop ([pos from])
         (match (with-semaphore tokens-sema (token-ref pos))
           [(list beg end (struct* data ([attribs attribs])))
-           (if (<= end upto)
+           (if (< beg upto)
                (cons (list beg end attribs)
                      (loop end))
                null)]
