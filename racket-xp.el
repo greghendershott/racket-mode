@@ -502,7 +502,7 @@ needs /some/ path-string? as a unique index."
            (racket--add-overlay beg end racket-xp-unused-face))
           (`(require ,beg ,end ,file)
            (put-text-property beg end 'racket-xp-require file))
-          (`(def/uses ,def-beg ,def-end ,req ,id ,uses)
+          (`(def->uses ,def-beg ,def-end ,req ,id ,uses)
            (let ((def-beg (copy-marker def-beg t))
                  (def-end (copy-marker def-end t))
                  (uses    (mapcar (lambda (use)
@@ -516,16 +516,22 @@ needs /some/ path-string? as a unique index."
              (when racket-xp-add-binding-faces
                (racket--xp-add-def-face (marker-position def-beg)
                                         (marker-position def-end)
-                                        req))
-             (dolist (use uses)
-               (pcase-let* ((`(,use-beg ,use-end) use))
-                 (put-text-property (marker-position use-beg)
-                                    (marker-position use-end)
-                                    'racket-xp-use (list def-beg def-end))
-                 (when racket-xp-add-binding-faces
-                   (racket--xp-add-use-face (marker-position use-beg)
-                                            (marker-position use-end)
-                                            req))))))
+                                        req))))
+          (`(use->defs ,use-beg ,use-end ,req ,defs)
+           (let ((use-beg (copy-marker use-beg t))
+                 (use-end (copy-marker use-end t))
+                 (defs    (mapcar (lambda (def)
+                                    (mapcar (lambda (pos)
+                                              (copy-marker pos t))
+                                            def))
+                                  defs)))
+             (put-text-property (marker-position use-beg)
+                                (marker-position use-end)
+                                'racket-xp-use defs)
+             (when racket-xp-add-binding-faces
+               (racket--xp-add-use-face (marker-position use-beg)
+                                        (marker-position use-end)
+                                        req))))
           (`(target/tails ,target ,calls)
            (let ((target (copy-marker target t))
                  (calls  (mapcar (lambda (call)
@@ -785,27 +791,31 @@ Obsolete: Newer versions of Emacs instead use the variable
               (racket--remove-overlays-in-buffer racket-xp-def-face
                                                  racket-xp-use-face)
               (pcase def
-                (`(,kind ,_id ,(and uses `((,beg ,_end) . ,_)))
+                (`(,kind ,_id ,uses)
                  (when (or (eq kind 'local)
                            racket-xp-highlight-imports-p)
-                   (pcase (get-text-property beg 'racket-xp-use)
-                     (`(,beg ,end)
-                      (racket--add-overlay beg end racket-xp-def-face)))
                    (dolist (use uses)
                      (pcase use
                        (`(,beg ,end)
+                        (dolist (def (get-text-property beg 'racket-xp-use))
+                          (pcase def
+                            (`(,beg ,end)
+                             (unless (overlays-in beg end)
+                               (racket--add-overlay beg end racket-xp-def-face)))))
                         (racket--add-overlay beg end racket-xp-use-face)))))))
-              (pcase use
-                (`(,def-beg ,def-end)
-                 (pcase (get-text-property def-beg 'racket-xp-def)
-                   (`(,kind ,_id ,uses)
-                    (when (or (eq kind 'local)
-                              racket-xp-highlight-imports-p)
-                      (racket--add-overlay def-beg def-end racket-xp-def-face)
-                      (dolist (use uses)
-                        (pcase use
-                          (`(,beg ,end)
-                           (racket--add-overlay beg end racket-xp-use-face)))))))))))
+              (dolist (use use)
+                (pcase use
+                  (`(,def-beg ,def-end)
+                   (pcase (get-text-property def-beg 'racket-xp-def)
+                     (`(,kind ,_id ,uses)
+                      (when (or (eq kind 'local)
+                                racket-xp-highlight-imports-p)
+                        (unless (overlays-in def-beg def-end)
+                          (racket--add-overlay def-beg def-end racket-xp-def-face))
+                        (dolist (use uses)
+                          (pcase use
+                            (`(,beg ,end)
+                             (racket--add-overlay beg end racket-xp-use-face))))))))))))
           ;; Add recursion tail and target overlays
           (let ((target  (get-text-property point 'racket-xp-tail-target))
                 (context (get-text-property point 'racket-xp-tail-position)))
@@ -887,7 +897,7 @@ Moving before/after the first/last use wraps around.
 
 If point is instead on a definition, then go to its first use."
   (pcase (get-text-property (racket--point) 'racket-xp-use)
-    (`(,beg ,_end)
+    (`((,beg ,_end) . ,_more-defs)
      (pcase (get-text-property beg 'racket-xp-def)
        (`(,_kind ,_id ,uses)
         (let* ((ix-this (seq-position uses (point)
@@ -902,7 +912,7 @@ If point is instead on a definition, then go to its first use."
                (next (nth ix-next uses)))
           (goto-char (car next))))))
     (_ (pcase (get-text-property (racket--point) 'racket-xp-def)
-         (`(,_kind ,_id ((,beg ,_end) . ,_)) (goto-char beg))))))
+         (`(,_kind ,_id ((,beg ,_end) . ,_more-uses)) (goto-char beg))))))
 
 (defun racket-xp-next-use ()
   "When point is on a use, go to the next, sibling use."
@@ -918,31 +928,28 @@ If point is instead on a definition, then go to its first use."
   "Rename a local definition and its uses in the current file."
   (interactive)
   (pcase-let*
-      (;; Try to get a def prop and a use prop at point
-       (def-prop     (get-text-property (racket--point) 'racket-xp-def))
-       (uses-prop    (get-text-property (racket--point) 'racket-xp-use))
-       (_            (unless (or uses-prop def-prop)
-                       (user-error "Not a definition or use")))
-       ;; OK, we have one of the props. Use it to get the the other one.
-       (uses-prop    (or uses-prop
-                         (pcase-let ((`(,_kind ,_id ((,beg ,_end) . ,_)) def-prop))
-                           (get-text-property beg 'racket-xp-use))))
-       (def-prop     (or def-prop
-                         (pcase-let ((`(,beg ,_end) uses-prop))
-                           (get-text-property beg 'racket-xp-def))))
-       (`(,kind ,old-id ,uses-locs)  def-prop)
-       (_            (unless (eq kind 'local)
-                       (user-error "Can only rename local definitions, not imports")))
-       (def-loc      uses-prop)
-       (locs         (cons def-loc uses-locs))
-       (new-id       (read-string (format "Rename %s to: " old-id) nil nil old-id))
-       (marker-pairs (mapcar (lambda (loc)
-                               (let ((beg (make-marker))
-                                     (end (make-marker)))
-                                 (set-marker beg (nth 0 loc) (current-buffer))
-                                 (set-marker end (nth 1 loc) (current-buffer))
-                                 (list beg end)))
-                             locs))
+      ((old-id nil)
+       ;; Keep in mind that the racket-xp-use property is a list of
+       ;; definitions, and the racket-xp-def property includes a list
+       ;; of uses.
+       (defs (or (get-text-property (racket--point) 'racket-xp-use)
+                 (when-let (def (get-text-property (racket--point)
+                                                   'racket-xp-def))
+                   (pcase def
+                     (`(,_kind ,_id ((,beg ,_end) . ,_))
+                      (get-text-property beg 'racket-xp-use))))
+                 (user-error "Point is not on a definition or use")))
+       (uses (apply #'append
+                    (mapcar (pcase-lambda (`(,beg ,_end))
+                              (pcase (get-text-property beg 'racket-xp-def)
+                                (`(,kind ,id ,uses)
+                                 (unless (eq kind 'local)
+                                   (user-error "Can only rename local definitions, not import"))
+                                 (setq old-id id)
+                                 uses)))
+                            defs)))
+       (sites (seq-uniq (append defs uses)))
+       (new-id (read-string (format "Rename %s to: " old-id) nil nil old-id))
        (point-marker (let ((m (make-marker)))
                        (set-marker m (point) (current-buffer)))))
     ;; Don't let our after-change hook run while we make changes,
@@ -950,9 +957,9 @@ If point is instead on a definition, then go to its first use."
     ;; `inhibit-modification-hooks' is too strong here; inhibit just
     ;; our hook.
     (let ((racket--xp-inhibit-after-change-hook t))
-      (dolist (marker-pair marker-pairs)
-        (let ((beg (marker-position (nth 0 marker-pair)))
-              (end (marker-position (nth 1 marker-pair))))
+      (dolist (site sites)
+        (let ((beg (marker-position (nth 0 site)))
+              (end (marker-position (nth 1 site))))
           (delete-region beg end)
           (goto-char beg)
           (insert new-id))))
@@ -1202,55 +1209,67 @@ else returns STR."
   (let ((str (if (not (racket--xp-props-for-xref-at 0 str))
                  (racket--xp-find-propertized-string str)
                str)))
-    (list
-     (or
-      ;; Something annotated as add-open-require-menu by drracket/check-syntax
-      (when-let (path (get-text-property 0 'racket-xp-require str))
-        (xref-make str (xref-make-file-location path 1 0)))
-      ;; Something annotated for jump-to-definition by drracket/check-syntax
-      (pcase (get-text-property 0 'racket-xp-visit str)
-        (`(,path ,subs ,ids)
-         (pcase (racket--cmd/await nil
-                                   `(def/drr
-                                      ,(racket-file-name-front-to-back
-                                        (racket--xp-buffer-file-name))
-                                      ,(racket-file-name-front-to-back path)
-                                      ,subs
-                                      ,ids))
-           (`(,path ,line ,col)
+    (or
+     ;; Something annotated as add-open-require-menu by drracket/check-syntax
+     (when-let (path (get-text-property 0 'racket-xp-require str))
+       (list (xref-make str (xref-make-file-location path 1 0))))
+     ;; Something annotated for jump-to-definition by drracket/check-syntax
+     (pcase (get-text-property 0 'racket-xp-visit str)
+       (`(,path ,subs ,ids)
+        (pcase (racket--cmd/await nil
+                                  `(def/drr
+                                    ,(racket-file-name-front-to-back
+                                      (racket--xp-buffer-file-name))
+                                    ,(racket-file-name-front-to-back path)
+                                    ,subs
+                                    ,ids))
+          (`(,path ,line ,col)
+           (list
             (xref-make str
                        (xref-make-file-location
-                        (racket-file-name-back-to-front path) line col))))))
-      (pcase (get-text-property 0 'racket-xp-use str)
-        (`(,beg ,end)
-         (xref-make (save-restriction (widen) (buffer-substring beg end))
-                    (xref-make-buffer-location (current-buffer)
-                                               (marker-position beg)))))
-      (pcase (get-text-property 0 'racket-xp-def str)
-        (`(local ,id ((,use-beg ,_use-end) . ,_))
-         (when-let (def-beg (car (get-text-property use-beg 'racket-xp-use)))
-           (xref-make id
-                      (xref-make-buffer-location (current-buffer)
-                                                 (marker-position def-beg)))))
-        ;; Annotated by dr/cs as imported module; visit the module
-        (`(import ,id . ,_)
-         (xref-backend-definitions 'racket-xref-module id)))
-      ;; Something that, for whatever reason, drracket/check-syntax
-      ;; did not annotate. Use the back end `def` command (although it
-      ;; can only find definitions imported at the file module level,
-      ;; not submodules, since all we give it is a plain string and no
-      ;; position.)
-      (pcase (racket--cmd/await nil `(def ,(racket-file-name-front-to-back
-                                            (racket--xp-buffer-file-name))
-                                          ,(substring-no-properties str)))
-        (`(,path ,line ,col)
+                        (racket-file-name-back-to-front path) line col)))))))
+     (when-let (defs (get-text-property 0 'racket-xp-use str))
+       (mapcar (pcase-lambda (`(,beg ,end))
+                 (xref-make (save-restriction
+                              (widen)
+                              (format "%s %s"
+                                      (buffer-substring-no-properties beg end)
+                                      (marker-position beg)))
+                            (xref-make-buffer-location (current-buffer)
+                                                       (marker-position beg))))
+               defs))
+     (pcase (get-text-property 0 'racket-xp-def str)
+       (`(local ,id ((,use-beg ,_use-end) . ,_))
+        (when-let (defs (get-text-property use-beg 'racket-xp-use))
+          (mapcar (pcase-lambda (`(,beg ,_end))
+                    (xref-make (format "%s %s"
+                                       id
+                                       (marker-position beg))
+                               (xref-make-buffer-location (current-buffer)
+                                                          (marker-position beg))))
+                  defs)))
+       ;; Annotated by dr/cs as imported module; visit the module
+       (`(import ,id . ,_)
+        (xref-backend-definitions 'racket-xref-module id)))
+     ;; Something that, for whatever reason, drracket/check-syntax
+     ;; did not annotate. Use the back end `def` command (although it
+     ;; can only find definitions imported at the file module level,
+     ;; not submodules, since all we give it is a plain string and no
+     ;; position.)
+     (pcase (racket--cmd/await nil `(def ,(racket-file-name-front-to-back
+                                           (racket--xp-buffer-file-name))
+                                         ,(substring-no-properties str)))
+       (`(,path ,line ,col)
+        (list
          (xref-make str
-                    (xref-make-file-location path line col)))
-        (`kernel
+                    (xref-make-file-location path line col))))
+       (`kernel
+        (list
          (xref-make str
                     (xref-make-bogus-location
-                     "Defined in #%%kernel -- source not available")))
-        (_
+                     "Defined in #%%kernel -- source not available"))))
+       (_
+        (list
          (xref-make str
                     (xref-make-bogus-location
                      "Cannot find definition; maybe if identifier is imported in a submodule but not used"))))))))

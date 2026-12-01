@@ -1,4 +1,4 @@
-;; Copyright (c) 2013-2024 by Greg Hendershott.
+;; Copyright (c) 2013-2026 by Greg Hendershott.
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 
 #lang racket/base
@@ -123,7 +123,8 @@
     (define im-jumps (make-interval-map))
     (define im-docs (make-interval-map))
     (define im-unused-requires (make-interval-map))
-    (define ht-defs/uses (make-hash))
+    (define ht-def->uses (make-hash))
+    (define ht-use->defs (make-hash))
     (define ht-imenu (make-hash))
     (define local-completion-candidates (mutable-set))
     (define ht-tails (make-hash))
@@ -146,19 +147,28 @@
                       _actual? _level require-arrow? _name-dup?)
       (when (and (valid-beg/end? def-beg def-end)
                  (valid-beg/end? use-beg use-end))
-        ;; Consolidate the add-arrow/name-dup items into a hash table
-        ;; with one item per definition. The key is the definition position.
-        ;; The value is the set of its uses' positions.
-        (hash-update! ht-defs/uses
+        ;; Consolidate the add-arrow/name-dup items into two hash
+        ;; tables, one from definition to uses, and the other from use
+        ;; to definitions (although uncommon, an arrow may point from
+        ;; one use to multiple definitions).
+        (define req (match require-arrow?
+                      ['module-lang 'module-lang]
+                      [#t           'import]
+                      [#f           'local]))
+        (hash-update! ht-def->uses
                       (list (substring code-str def-beg def-end)
-                            (match require-arrow?
-                              ['module-lang 'module-lang]
-                              [#t           'import]
-                              [#f           'local])
+                            req
                             (add1 def-beg)
                             (add1 def-end))
                       (λ (v) (set-add v (list (add1 use-beg)
                                               (add1 use-end))))
+                      (set))
+        (hash-update! ht-use->defs
+                      (list req
+                            (add1 use-beg)
+                            (add1 use-end))
+                      (λ (v) (set-add v (list (add1 def-beg)
+                                              (add1 def-end))))
                       (set))
         (unless require-arrow?
           ;; For now assume this means a local binding and add a
@@ -287,16 +297,24 @@
         (match-define (list beg end str) v)
         (send this syncheck:add-mouse-over-status "" beg end str))
 
-      ;; Convert ht-defs/uses to a list of defs, each of whose uses
+      ;; Convert ht-def->uses to a list of defs, each of whose uses
       ;; are sorted by positions.
-      (define defs/uses
-        (with-time/log 'defs/uses
-          (for/list ([(def uses) (in-hash ht-defs/uses)])
+      (define def->uses
+        (with-time/log 'def->uses
+          (for/list ([(def uses) (in-hash ht-def->uses)])
             (match-define (list sym req def-beg def-end) def)
-            (list 'def/uses
+            (list 'def->uses
                   def-beg def-end
                   req sym
                   (sort (set->list uses) < #:key car)))))
+      (define use->defs
+        (with-time/log 'use->defs
+          (for/list ([(use defs) (in-hash ht-use->defs)])
+            (match-define (list req use-beg use-end) use)
+            (list 'use->defs
+                  use-beg use-end
+                  req
+                  (sort (set->list defs) < #:key car)))))
       (define targets/tails
         (for/list ([(target tails) (in-hash ht-tails)])
           (list 'target/tails target (sort (set->list tails) <))))
@@ -322,7 +340,8 @@
                        "; "))))
       ;; Append all and sort by `beg` position
       (sort (append
-             defs/uses
+             def->uses
+             use->defs
              targets/tails
              (im->list im-mouse-overs     'info mouse-over-set->result)
              (im->list im-jumps           'jump)
