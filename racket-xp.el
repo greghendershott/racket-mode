@@ -728,15 +728,22 @@ Obsolete: Newer versions of Emacs instead use the variable
   nil)
 
 (defun racket--add-overlay (beg end face &optional priority)
-  (let ((o (make-overlay beg end)))
-    (overlay-put o 'priority (or priority 0)) ;below other overlays e.g. isearch
-    (overlay-put o 'face face)
-    (dolist (p '(modification-hooks
-                 insert-in-front-hooks
-                 insert-behind-hooks))
-      (overlay-put o p (list #'racket--modifying-overlay-deletes-it)))
-    (overlay-put o 'insert-in-front-hooks (list #'racket--modifying-overlay-deletes-it))
-    o))
+  "Add an overlay to override the face.
+
+Does not add an overlay when one already exists at BEG for that face."
+  (unless (seq-some (lambda (o)
+                      (equal face (overlay-get o 'face)))
+                    (overlays-at beg))
+    (let ((o (make-overlay beg end)))
+      (overlay-put o 'face face)
+      ;; Default below other overlays e.g. isearch:
+      (overlay-put o 'priority (or priority 0))
+      (dolist (p '(modification-hooks
+                   insert-in-front-hooks
+                   insert-behind-hooks))
+        (overlay-put o p
+                     (list #'racket--modifying-overlay-deletes-it)))
+      o)))
 
 (defun racket--modifying-overlay-deletes-it (o &rest _)
   (let ((inhibit-modification-hooks t))
@@ -800,8 +807,7 @@ Obsolete: Newer versions of Emacs instead use the variable
                         (dolist (def (get-text-property beg 'racket-xp-use))
                           (pcase def
                             (`(,beg ,end)
-                             (unless (overlays-in beg end)
-                               (racket--add-overlay beg end racket-xp-def-face)))))
+                             (racket--add-overlay beg end racket-xp-def-face))))
                         (racket--add-overlay beg end racket-xp-use-face)))))))
               (dolist (use use)
                 (pcase use
@@ -810,8 +816,7 @@ Obsolete: Newer versions of Emacs instead use the variable
                      (`(,kind ,_id ,uses)
                       (when (or (eq kind 'local)
                                 racket-xp-highlight-imports-p)
-                        (unless (overlays-in def-beg def-end)
-                          (racket--add-overlay def-beg def-end racket-xp-def-face))
+                        (racket--add-overlay def-beg def-end racket-xp-def-face)
                         (dolist (use uses)
                           (pcase use
                             (`(,beg ,end)
