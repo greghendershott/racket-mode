@@ -297,24 +297,29 @@
         (match-define (list beg end str) v)
         (send this syncheck:add-mouse-over-status "" beg end str))
 
-      ;; Convert ht-def->uses to a list of defs, each of whose uses
-      ;; are sorted by positions.
-      (define def->uses
-        (with-time/log 'def->uses
-          (for/list ([(def uses) (in-hash ht-def->uses)])
-            (match-define (list sym req def-beg def-end) def)
-            (list 'def->uses
-                  def-beg def-end
-                  req sym
+      ;; Consolidate the defs and uses hash-tables into a single flat
+      ;; list, each element of which is a set of related binding
+      ;; sites. Note: When we support syncheck:unused-binders, we
+      ;; could add such items to this list with an empty list of uses.
+      (define bind-arrow-relations
+        (let ([xs
+               (for/list ([(k v) (in-hash ht-use->defs)])
+                 (match-define (list req use-beg use-end) k)
+                 (define sym (substring code-str (sub1 use-beg) (sub1 use-end)))
+                 (define defs (set->list v))
+                 (list use-beg use-end sym req defs))]
+              [ht (make-hash)])
+          (for ([v (in-list xs)])
+            (match-define (list use-beg use-end sym req defs) v)
+            (hash-update! ht
+                          (list sym req defs)
+                          (λ (v) (set-add v (list use-beg use-end)))
+                          (set)))
+          (for/list ([(k uses) (in-hash ht)])
+            (match-define (list sym req defs) k)
+            (list sym req
+                  (sort defs             < #:key car)
                   (sort (set->list uses) < #:key car)))))
-      (define use->defs
-        (with-time/log 'use->defs
-          (for/list ([(use defs) (in-hash ht-use->defs)])
-            (match-define (list req use-beg use-end) use)
-            (list 'use->defs
-                  use-beg use-end
-                  req
-                  (sort (set->list defs) < #:key car)))))
       (define targets/tails
         (for/list ([(target tails) (in-hash ht-tails)])
           (list 'target/tails target (sort (set->list tails) <))))
@@ -337,11 +342,11 @@
                      v)])
           (list ;im->list expects a list
            (string-join (sort (set->list v) string<=?)
-                       "; "))))
+                        "; "))))
       ;; Append all and sort by `beg` position
       (sort (append
-             def->uses
-             use->defs
+             (list (list 'bind-arrow-relations
+                         1 1 bind-arrow-relations))
              targets/tails
              (im->list im-mouse-overs     'info mouse-over-set->result)
              (im->list im-jumps           'jump)
@@ -482,6 +487,13 @@
   (define (check-file path)
     (time (do-check-syntax path (file->string path))))
   (check-file (path->string (syntax-source #'here))))
+
+#;
+(module+ example-2
+  (require racket/file)
+  (define (check-file path)
+    (time (do-check-syntax path (file->string path))))
+  (check-file "/var/tmp/example.rkt"))
 
 (module+ test
   (require racket/file)
