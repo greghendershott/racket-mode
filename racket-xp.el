@@ -499,7 +499,7 @@ needs /some/ path-string? as a unique index."
            (racket--add-overlay beg end racket-xp-unused-face))
           (`(require ,beg ,end ,file)
            (put-text-property beg end 'racket-xp-require file))
-          (`(bind-arrow-relations ,_n/a ,_n/a ,items)
+          (`(bind-arrow-relations ,_beg ,_end ,items)
            (cl-flet ((markerize-span (span)
                        (mapcar (lambda (v) (copy-marker v t)) span))
                      (put-item-to-props (item spans kind defp)
@@ -863,35 +863,84 @@ command prefixes you supply.
 
 ;;; Navigation
 
-(defun racket-xp--forward-use (amt)
+(defun racket--xp-forward-use (amt)
   "When point is on a use, go AMT uses forward. AMT may be negative.
 
 Moving before/after the first/last use wraps around.
 
 If point is instead on a definition, then go to its first use."
   (pcase (get-text-property (racket--point) 'racket-xp-bind)
-    (`(,_id ,_kind ,_defs ,(and uses (guard uses)))
-     (let* ((ix-this (seq-position uses (point)
-                                   (lambda (use pt)
-                                     (pcase use
-                                       (`(,beg ,end) (and (<= beg pt)
-                                                          (< pt end)))))))
-            (ix-next (+ ix-this amt))
-            (ix-next (if (> amt 0)
-                         (if (>= ix-next (length uses)) 0 ix-next)
-                       (if (< ix-next 0) (1- (length uses)) ix-next)))
-            (next (nth ix-next uses)))
-       (goto-char (car next))))))
+    (`(,_id ,_kind ,defs ,uses)
+     (let* ((pt (racket--point))
+            (ix-this (seq-position uses pt
+                                   (pcase-lambda (`(,beg ,end) pt)
+                                     (and (<= beg pt) (< pt end))))))
+       (if ix-this
+           (let* ((ix-next (+ ix-this amt))
+                  (ix-next (if (> amt 0)
+                               (if (>= ix-next (length uses)) 0 ix-next)
+                             (if (< ix-next 0) (1- (length uses)) ix-next)))
+                  (next (nth ix-next uses)))
+             (goto-char (car next)))
+         (if (and (seq-some (pcase-lambda (`(,beg ,end))
+                              (and (<= beg pt) (< pt end)))
+                            defs)
+                  uses)
+             (goto-char (car (car uses)))
+           (user-error "Point is not on a use or definition")))))
+    (_ (user-error "Point is not on a use or definition"))))
 
 (defun racket-xp-next-use ()
   "When point is on a use, go to the next, sibling use."
   (interactive)
-  (racket-xp--forward-use 1))
+  (racket--xp-forward-use 1))
 
 (defun racket-xp-previous-use ()
   "When point is on a use, go to the previous, sibling use."
   (interactive)
-  (racket-xp--forward-use -1))
+  (racket--xp-forward-use -1))
+
+(defun racket--xp-prop-change (pos prop amt)
+  "Find start of the next/previous occurrence of PROP, if any."
+  ;; Someday/maybe: Handle more than just -1 or 1.
+  (let ((f (pcase amt
+             (-1 #'previous-single-property-change)
+             ( 1 #'next-single-property-change))))
+    (pcase (and f (funcall f pos prop))
+      ((and (pred integerp) pos)
+       ;; Unless this is where the prop starts, find that.
+       (unless (get-text-property pos prop)
+         (setq pos (funcall f pos prop)))
+       pos))))
+
+(defun racket--xp-forward-def (amt)
+  (let ((done nil)
+        (pos (racket--point))
+        (prop 'racket-xp-bind))
+    (while (not done)
+      (setq pos (racket--xp-prop-change pos prop amt))
+      (if pos
+          (pcase (get-text-property pos prop)
+            (`(,_id ,_kind ,defs ,_uses)
+             (when (seq-some (pcase-lambda (`(,beg ,end))
+                               (and (<= beg pos) (< pos end)))
+                             defs)
+               (goto-char pos)
+               (setq done t)))
+            (_
+             (setq pos (if (< amt 0) (1- pos) (1+ pos)))
+             (setq done nil)))
+        (setq done t)))))
+
+(defun racket-xp-next-definition ()
+  "Move point to the next definition."
+  (interactive)
+  (racket--xp-forward-def 1))
+
+(defun racket-xp-previous-definition ()
+  "Move point to the previous definition."
+  (interactive)
+  (racket--xp-forward-def -1))
 
 (defun racket-xp-rename ()
   "Rename a local definition and its uses in the current file."
@@ -919,31 +968,6 @@ If point is instead on a definition, then go to its first use."
        (goto-char (marker-position point-marker))
        (racket-xp-annotate)))
     (_ (user-error "Point is not on a definition or use"))))
-
-(defun racket--xp-forward-prop (prop amt)
-  "Move point to the next or previous occurrence of PROP, if any.
-If moved, return the new position, else nil."
-  ;; Someday/maybe: Handle more than just -1 or 1.
-  (let ((f (cl-case amt
-             (-1 #'previous-single-property-change)
-             ( 1 #'next-single-property-change))))
-    (pcase (and f (funcall f (racket--point) prop))
-      ((and (pred integerp) pos)
-       ;; Unless this is where the prop starts, find that.
-       (unless (get-text-property pos prop)
-         (setq pos (funcall f pos prop)))
-       (when pos (goto-char pos))
-       pos))))
-
-(defun racket-xp-next-definition ()
-  "Move point to the next definition."
-  (interactive)
-  (racket--xp-forward-prop 'racket-xp-def 1))
-
-(defun racket-xp-previous-definition ()
-  "Move point to the previous definition."
-  (interactive)
-  (racket--xp-forward-prop 'racket-xp-def -1))
 
 ;;; tail and enclosing expressions
 
