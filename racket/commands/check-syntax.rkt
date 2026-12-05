@@ -8,7 +8,6 @@
          racket/format
          racket/match
          racket/set
-         (only-in racket/sequence in-syntax)
          racket/string
          racket/class
          drracket/check-syntax
@@ -115,8 +114,26 @@
         (cons 'imenu       imenu)
         (cons 'annotations annotations)))
 
+;; The syncheck:unused-binders method is present only in newer
+;; versions of annotations-mixin. We want to override when present,
+;; else simply ignore and not error. Although we can't conditionally
+;; define/override, we can conditionally wrap our mixin class in
+;; another superclass, ergo the following dance.
+(define (unused-binders-mixin %)
+  (cond
+    [(method-in-interface? 'syncheck:unused-binders (class->interface %))
+     (class %
+       (define/override (syncheck:unused-binders binders)
+         (send this add-unused-binders binders))
+       (super-new))]
+    [else %]))
+
+(define our-annotations-mixin
+  (compose unused-binders-mixin
+           annotations-mixin))
+
 (define annotations-collector%
-  (class (annotations-mixin object%)
+  (class (our-annotations-mixin object%)
     (init-field src code-str)
 
     (define im-mouse-overs (make-interval-map))
@@ -290,6 +307,10 @@
       (when (valid-beg/end? beg end)
         (interval-map-set! im-requires beg end (list file))))
 
+    (define unused-binders null)
+    (define/public (add-unused-binders binders)
+      (set! unused-binders (cons binders unused-binders)))
+
     (define/public (get-annotations)
       ;; Obtain any online-check-syntax log message values and treat
       ;; them as mouse-overs.
@@ -298,9 +319,14 @@
         (send this syncheck:add-mouse-over-status "" beg end str))
 
       ;; Consolidate the defs and uses hash-tables into a single flat
-      ;; list, each element of which is a set of related binding
-      ;; sites. Note: When we support syncheck:unused-binders, we
-      ;; could add such items to this list with an empty list of uses.
+      ;; list, each element of which is a set of related binder and
+      ;; reference sites (defs and uses).
+      ;;
+      ;; Also, add some items we wouldn't otherwise know about
+      ;; (reported by syncheck:unused-binders): One or more sites
+      ;; binding the same identifier but having no references. Adding
+      ;; these as a specialization of the general case, surfaces them
+      ;; for features like highlighting, racket-xp-rename, etc.
       (define bind-arrow-relations
         (let ([xs
                (for/list ([(k v) (in-hash ht-use->defs)])
@@ -309,6 +335,14 @@
                  (define defs (set->list v))
                  (list use-beg use-end sym req defs))]
               [ht (make-hash)])
+          (for* ([ubs (in-list unused-binders)]
+                 [ubs (in-value (set->list ubs))])
+            (match-define (cons (list _ beg end) _) ubs)
+            (define sym (substring code-str beg end))
+            (define defs (for/list ([def (in-set ubs)])
+                           (match-define (list _ beg end) def)
+                           (list (add1 beg) (add1 end))))
+            (hash-set! ht (list sym 'local defs) (set)))
           (for ([v (in-list xs)])
             (match-define (list use-beg use-end sym req defs) v)
             (hash-update! ht

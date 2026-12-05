@@ -870,8 +870,7 @@ Moving before/after the first/last use wraps around.
 
 If point is instead on a definition, then go to its first use."
   (pcase (get-text-property (racket--point) 'racket-xp-bind)
-    (`(,_id ,_kind ,_defs ,uses)
-     ;; FIXME; old on-def behavior
+    (`(,_id ,_kind ,_defs ,(and uses (guard uses)))
      (let* ((ix-this (seq-position uses (point)
                                    (lambda (use pt)
                                      (pcase use
