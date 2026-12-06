@@ -140,7 +140,6 @@
     (define im-jumps (make-interval-map))
     (define im-docs (make-interval-map))
     (define im-unused-requires (make-interval-map))
-    (define ht-def->uses (make-hash))
     (define ht-use->defs (make-hash))
     (define ht-imenu (make-hash))
     (define local-completion-candidates (mutable-set))
@@ -164,22 +163,13 @@
                       _actual? _level require-arrow? _name-dup?)
       (when (and (valid-beg/end? def-beg def-end)
                  (valid-beg/end? use-beg use-end))
-        ;; Consolidate the add-arrow/name-dup items into two hash
-        ;; tables, one from definition to uses, and the other from use
-        ;; to definitions (although uncommon, an arrow may point from
-        ;; one use to multiple definitions).
+        ;; Consolidate the add-arrow/name-dup items into a hash table
+        ;; from use to definitions (plural; although uncommon, an
+        ;; arrow may point from one use to multiple definitions).
         (define req (match require-arrow?
                       ['module-lang 'module-lang]
                       [#t           'import]
                       [#f           'local]))
-        (hash-update! ht-def->uses
-                      (list (substring code-str def-beg def-end)
-                            req
-                            (add1 def-beg)
-                            (add1 def-end))
-                      (λ (v) (set-add v (list (add1 use-beg)
-                                              (add1 use-end))))
-                      (set))
         (hash-update! ht-use->defs
                       (list req
                             (add1 use-beg)
@@ -246,10 +236,7 @@
     ;; source of extra completion candidates, because they can include
     ;; macro-generated bindings -- like `foo?` and `foo-bar` from
     ;; `(struct foo (bar))` -- which wouldn't necessarily otherwise be
-    ;; annotated by syncheck:add-arrow or syncheck:add-mouse-over. But
-    ;; for that same reason, they're not useful for ht-def/uses
-    ;; because many of them may overlap for the same source span,
-    ;; which won't work well for front-end features.
+    ;; annotated by syncheck:add-arrow or syncheck:add-mouse-over.
     (define/override (syncheck:add-definition-target _src beg _end symbol rev-mods)
       (let trie-set! ([ht   ht-imenu]
                       [keys (reverse
@@ -318,42 +305,40 @@
         (match-define (list beg end str) v)
         (send this syncheck:add-mouse-over-status "" beg end str))
 
-      ;; Consolidate the defs and uses hash-tables into a single flat
-      ;; list, each element of which is a set of related binder and
-      ;; reference sites (defs and uses).
-      ;;
-      ;; Also, add some items we wouldn't otherwise know about
-      ;; (reported by syncheck:unused-binders): One or more sites
-      ;; binding the same identifier but having no references. Adding
-      ;; these as a specialization of the general case, surfaces them
-      ;; for features like highlighting, racket-xp-rename, etc.
-      (define bind-arrow-relations
-        (let ([xs
-               (for/list ([(k v) (in-hash ht-use->defs)])
-                 (match-define (list req use-beg use-end) k)
-                 (define sym (substring code-str (sub1 use-beg) (sub1 use-end)))
-                 (define defs (set->list v))
-                 (list use-beg use-end sym req defs))]
-              [ht (make-hash)])
-          (for* ([ubs (in-list unused-binders)]
-                 [ubs (in-value (set->list ubs))])
-            (match-define (cons (list _ beg end) _) ubs)
-            (define sym (substring code-str beg end))
-            (define defs (for/list ([def (in-set ubs)])
-                           (match-define (list _ beg end) def)
-                           (list (add1 beg) (add1 end))))
-            (hash-set! ht (list sym 'local defs) (set)))
-          (for ([v (in-list xs)])
-            (match-define (list use-beg use-end sym req defs) v)
-            (hash-update! ht
-                          (list sym req defs)
-                          (λ (v) (set-add v (list use-beg use-end)))
-                          (set)))
-          (for/list ([(k uses) (in-hash ht)])
-            (match-define (list sym req defs) k)
-            (list sym req
-                  (sort defs             < #:key car)
-                  (sort (set->list uses) < #:key car)))))
+      (define bind-arrow-relations ;(list (list sym kind defs uses)
+        (append
+         ;; Consolidate the use->defs hash-table into a single flat
+         ;; list, each element of which enumerates related defs and
+         ;; uses (a.k.a. bindings and references).
+         (let ([ht (make-hash)])
+           (for ([(k v) (in-hash ht-use->defs)])
+             (match-define (list kind use-beg use-end) k)
+             (define sym (substring code-str (sub1 use-beg) (sub1 use-end)))
+             (define defs (set->list v))
+             (list use-beg use-end sym kind defs)
+             (hash-update! ht
+                           (list sym kind defs)
+                           (λ (v) (set-add v (list use-beg use-end)))
+                           (set)))
+           (for/list ([(k uses) (in-hash ht)])
+             (match-define (list sym kind defs) k)
+             (list sym kind
+                   (sort defs             < #:key car)
+                   (sort (set->list uses) < #:key car))))
+         ;; Append items reported by syncheck:unused-binders, each of
+         ;; which is a set of one or more sites binding the same
+         ;; identifier but having no references. Including these, as a
+         ;; specialization of the general case, surfaces them for
+         ;; features like highlighting, racket-xp-rename, etc.
+         (for/list ([ubs (in-list unused-binders)])
+           (match-define (cons (list _ beg end) _) (set->list ubs))
+           (define sym (substring code-str beg end))
+           (define defs (for/list ([def (in-set ubs)])
+                          (match-define (list _ beg end) def)
+                          (list (add1 beg) (add1 end))))
+           (list sym 'local
+                 (sort defs < #:key car)
+                 null))))
       (define targets/tails
         (for/list ([(target tails) (in-hash ht-tails)])
           (list 'target/tails target (sort (set->list tails) <))))
