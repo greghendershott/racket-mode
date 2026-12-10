@@ -194,6 +194,7 @@
          #:when desc
          #:unless (hide? desc)
          [term (in-value (car (entry-words entry)))]
+         [term (in-value (match term ["" "||"] [v v]))] ;#772
          [also (in-value (get-extras desc 'long-key))]
          [tag (in-value (entry-tag entry))])
     (add! term desc tag)
